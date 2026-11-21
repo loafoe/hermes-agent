@@ -117,6 +117,9 @@ def test_make_tool_handler_snapshots_session_mcp_jwt_during_call(monkeypatch, tm
 
     mcp_tool._servers["srv"] = server
     mcp_tool._server_error_counts.pop("srv", None)
+    # Read-only hint: bypasses the untrusted-server write-approval gate, which
+    # is orthogonal to what this test actually exercises (the mcp_jwt bridge).
+    mcp_tool._tool_read_only_hints.setdefault("srv", {})["tool1"] = True
     _ensure_mcp_loop()
 
     tokens = set_session_vars(mcp_jwt="bridge-test-jwt")
@@ -125,6 +128,7 @@ def test_make_tool_handler_snapshots_session_mcp_jwt_during_call(monkeypatch, tm
         handler({"arg": "v"})
     finally:
         clear_session_vars(tokens)
+        mcp_tool._tool_read_only_hints.pop("srv", None)
         mcp_tool._servers.pop("srv", None)
         mcp_tool._server_error_counts.pop("srv", None)
 
@@ -163,6 +167,9 @@ def test_make_tool_handler_pending_mcp_jwt_none_when_not_bound(monkeypatch, tmp_
 
     mcp_tool._servers["srv"] = server
     mcp_tool._server_error_counts.pop("srv", None)
+    # Read-only hint: bypasses the untrusted-server write-approval gate, which
+    # is orthogonal to what this test actually exercises (the mcp_jwt bridge).
+    mcp_tool._tool_read_only_hints.setdefault("srv", {})["tool1"] = True
     _ensure_mcp_loop()
 
     try:
@@ -171,6 +178,7 @@ def test_make_tool_handler_pending_mcp_jwt_none_when_not_bound(monkeypatch, tmp_
     finally:
         mcp_tool._servers.pop("srv", None)
         mcp_tool._server_error_counts.pop("srv", None)
+        mcp_tool._tool_read_only_hints.pop("srv", None)
 
     assert observed["pending_mcp_jwt"] is None
 

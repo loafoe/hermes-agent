@@ -1,9 +1,12 @@
 """Fork: forwarded caller credentials reach a durable API turn request-owned, never its payload."""
 import json
+import sqlite3
 
 import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
+
+from persistence.conversation.sessions import NewSession
 
 FORWARDED = {'X-MCP-Authorization': 'Bearer caller-mcp-jwt', 'X-LLM-Authorization': 'Bearer caller-llm-jwt',
              'X-Hermes-User-Id': 'someone@example.com'}
@@ -41,16 +44,16 @@ async def _stream(api, headers):
 
 
 @pytest.mark.asyncio
-async def test_session_stream_turn_runs_with_the_requests_forwarded_values(api, owner):
+async def test_session_stream_turn_runs_with_the_requests_forwarded_values(api, owner, tmp_path):
     seen = []
     _probe_turn(owner, seen)
     api._api_key = 'forwarded-values-key'
-    owner.db.create_session('fwd', source='api_server')
+    owner.persistence.sessions.create(NewSession(session_id='fwd', source='api_server'))
     text = await _stream(api, FORWARDED)
     assert 'event: run.completed' in text, text
     assert seen == [{'mcp': 'caller-mcp-jwt', 'llm': 'caller-llm-jwt', 'user': 'someone@example.com'}]
     assert not getattr(owner, 'api_forwarded', {})  # released with the request
-    with owner.db._read_ctx() as conn:
+    with sqlite3.connect(f'file:{tmp_path / "state.db"}?mode=ro', uri=True) as conn:
         stored = json.dumps([tuple(row) for row in conn.execute('SELECT * FROM session_admissions')], default=str)
     assert stored != '[]'
     assert not [value for value in VALUES if value in stored]
@@ -61,7 +64,7 @@ async def test_turn_without_forwarded_headers_binds_none(api, owner):
     seen = []
     _probe_turn(owner, seen)
     api._api_key = 'forwarded-values-key'
-    owner.db.create_session('fwd', source='api_server')
+    owner.persistence.sessions.create(NewSession(session_id='fwd', source='api_server'))
     assert 'event: run.completed' in await _stream(api, {})
     assert seen == [{'mcp': None, 'llm': None, 'user': None}]
 
