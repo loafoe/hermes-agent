@@ -122,9 +122,12 @@ def test_parallel_http_admission_waits_for_discovery_before_trust_recheck(connec
             await release.wait()
             core._tool_read_only_hints["parallel-probe"]["probe"] = False
 
-    def run(coro, timeout=30):
+    def run(coro, timeout=30, **kwargs):
+        # **kwargs swallows fail_fast: real callers into _run_on_mcp_loop always pass it
+        # (tools/mcp_tool_handlers.py's _call_tool_racing_stdio_death, fork-only JWT-forwarding
+        # fail-fast support), which this upstream test's wrapper otherwise rejects.
         scheduled.set()
-        return real_run(coro, timeout=timeout)
+        return real_run(coro, timeout=timeout, **kwargs)
 
     pending = asyncio.run_coroutine_threadsafe(rediscover(), core._mcp_loop)
     assert listing.wait(10)
