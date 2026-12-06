@@ -454,3 +454,47 @@ const link = `hermes://mcp/install?name=example&config=${btoa(JSON.stringify(con
 ```
 
 Opening the link never installs anything by itself: the desktop app shows a confirmation dialog with the server name and the full pretty-printed config (with an extra caution for `command`-based servers, which run a local process), and the user must explicitly confirm. Existing server names are never overwritten — the user is asked to rename or cancel.
+
+## Forwarding a caller's JWT (`auth: forward_jwt`)
+
+For MCP servers that should authorize each tool call as the calling user
+(e.g. an internal API gateway that expects a per-user Bearer token), set
+`auth: forward_jwt` on the server entry:
+
+```yaml
+mcp_servers:
+  internal_gateway:
+    url: "https://internal.example.com/mcp"
+    auth: forward_jwt
+```
+
+Callers of hermes-agent's API server (`/v1/chat/completions`, `/v1/responses`,
+`/api/sessions/*/chat[/stream]`, `/v1/runs`) supply the JWT via the
+`X-MCP-Authorization` request header:
+
+```
+X-MCP-Authorization: Bearer <jwt>
+```
+
+hermes-agent does not validate or decode this JWT. It is sent verbatim as
+`Authorization: Bearer <jwt>` on that turn's own tool, resource and prompt
+calls to this MCP server, and on nothing else: the shared connection's
+handshake, `tools/list` refreshes and keepalive never carry a caller's JWT,
+and concurrent turns each send their own. If the header is absent, no
+`Authorization` header is added (the server's own static `headers` config,
+if any, is still applied).
+
+A call the server refuses with `401` returns a `needs_reauth` tool error at
+once: hermes-agent can't renew a caller's token, so it doesn't attempt OAuth
+recovery, doesn't retry, and doesn't count the refusal against the server's
+circuit breaker (one caller's expired JWT must not block the server for
+every other caller). Other failures, including a `503`, are handled like
+on any other server.
+
+The JWT stays in memory with the request that sent it and is never stored
+with the queued turn, so a turn the gateway recovers after a restart (its
+request is gone) runs without it.
+
+`auth: forward_jwt` is only valid on HTTP/SSE (`url`-based) servers, not
+stdio (`command`-based) servers, and cannot be combined with `auth: oauth`
+on the same entry — both are rejected at config save/load time.

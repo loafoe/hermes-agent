@@ -16,6 +16,7 @@ from tools.mcp.errors import _MCP_HTTP_MAX_BODY_BYTES, NonMcpEndpointError, McpC
 from tools.mcp.lifecycle import _filter_mcp_children, _leader_start_time, _orphan_stdio_pid_servers, _orphan_stdio_pids, _stdio_pgids, _stdio_pids, _stdio_starttimes
 from hermes_cli.process_identity import own_process_groups, register_child, release_process_groups
 from tools.mcp.common import _core
+from tools.mcp.forward_jwt import build_forward_jwt_auth
 from tools.mcp.node_abi import node_abi_error
 from tools.mcp import config as _config
 from tools.mcp import events as _events
@@ -544,6 +545,14 @@ class MCPServerTransportMixin:
             logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
             raise
 
+    def _build_forward_jwt_auth(self):
+        """``auth: forward_jwt`` (fork): an httpx Auth that sends the calling turn's JWT on that call's own
+        requests only (``tools.mcp.forward_jwt``). Mutually exclusive with OAuth: the config validator
+        (``hermes_cli/mcp_security.py``) refuses any other ``auth`` value."""
+        if self._auth_type != "forward_jwt":
+            return None
+        return build_forward_jwt_auth()
+
     def _sse_transport(self, url: str, headers: dict, connect_timeout: float,
                        ssl_verify, client_cert, oauth_auth, strict_cfg_headers: bool):
         """``sse_client`` context manager for ``transport: sse`` entries."""
@@ -666,7 +675,8 @@ class MCPServerTransportMixin:
             headers["mcp-protocol-version"] = _core.LATEST_HANDSHAKE_VERSION
         connect_timeout = config.get("connect_timeout", _core._DEFAULT_CONNECT_TIMEOUT)
         common = (url, headers, connect_timeout, config.get("ssl_verify", True), _resolve_client_cert(self.name, config),
-                  self._build_oauth_auth(url, config), bool(config.get("strict_redirect_headers")))
+                  self._build_oauth_auth(url, config) or self._build_forward_jwt_auth(),
+                  bool(config.get("strict_redirect_headers")))
         handshake_before = self.initialize_result
         if config.get("transport") == "sse":
             return await self._serve_sse(common, float(connect_timeout), handshake_before)
