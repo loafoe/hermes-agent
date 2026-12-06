@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- fork: _set_session_env passes the API turn's forwarded mcp_jwt (X-MCP-Authorization) into set_session_vars; splitting the file is out of proportion to this change
 """Gateway runner - entry point for messaging platform integrations.
 
 Provides ``start_gateway()`` (start all configured adapters) and ``GatewayRunner`` (lifecycle).
@@ -3741,8 +3742,11 @@ class GatewayRunner(
         _adapter = (getattr(self, "adapters", None) or {}).get(source.platform)
         _async_delivery = getattr(_adapter, "supports_async_delivery", True)
         # #98619: an admitted API turn carries its session-id provenance; other platforms leave it unset.
+        # Fork: an admitted API turn also carries the caller's forwarded X-MCP-Authorization JWT
+        # (``mcp_jwt``), request-owned per ``gateway.session_api_forwarding``; other platforms leave it "".
         from gateway.session_api_turn import api_session_vars
-        _history_delivery = api_session_vars().get("session_history_delivery")
+        _api_vars = api_session_vars()
+        _history_delivery = _api_vars.get("session_history_delivery")
         return set_session_vars(
             platform=source.platform.value,
             chat_id=source.chat_id,
@@ -3761,7 +3765,8 @@ class GatewayRunner(
             session_id=context.session_id or "",
             message_id=str(source.message_id) if source.message_id else "",
             profile=getattr(source, "profile", "") or "",
-            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery)
+            async_delivery=_async_delivery, cron_session="", session_history_delivery=_history_delivery,
+            mcp_jwt=_api_vars.get("mcp_jwt", ""))
 
     def _clear_session_env(self, tokens: list) -> None:
         """Restore session context variables to their pre-handler values."""

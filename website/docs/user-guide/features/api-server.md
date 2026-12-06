@@ -453,6 +453,59 @@ Example:
 }
 ```
 
+### Forwarding the caller's own JWT to the LLM provider
+
+A `model_routes` entry can opt in to forwarding the calling HTTP client's own
+JWT as the credential Hermes uses when it calls out to that route's
+OpenAI-compatible LLM provider — instead of a statically configured provider
+API key. This is useful when the provider itself is a gateway (e.g.
+`agentgateway`-fronted Bedrock) that authorizes each request as the calling
+end user rather than as a single Hermes-wide service credential.
+
+Set `forward_caller_jwt: true` on the route and have the caller supply their
+JWT via the `X-LLM-Authorization` request header:
+
+```yaml
+gateway:
+  platforms:
+    api_server:
+      model_routes:
+        bedrock-gateway:
+          model: "anthropic.claude-sonnet-4-6"
+          base_url: "https://agentgateway.internal/v1"
+          forward_caller_jwt: true
+          # api_key: "fallback-key"   # used only if the caller sends no header
+```
+
+```
+X-LLM-Authorization: Bearer <caller-jwt>
+```
+
+Notes:
+
+- Hermes does not validate, decode, or inspect the JWT — it is opaque cargo,
+  forwarded byte-for-byte as the provider's `Authorization: Bearer` header.
+- `forward_caller_jwt: true` is a **full replace**, not additive: when the
+  header is present, it is the *only* Bearer credential sent to the provider
+  for that call — any statically configured route `api_key` is discarded for
+  calls that carry a caller JWT. If the header is absent, the route falls
+  back to its configured `api_key` (or the global default) as usual.
+- Scope is the **primary chat-completion call only** — auxiliary/fallback
+  calls the agent makes during the same session (context compression, image
+  analysis, session title generation) never receive the forwarded JWT; they
+  continue using the route's static `api_key`, if configured.
+- Only applies to `model_routes` entries (per-route, explicit opt-in) — never
+  to the global default provider.
+- `X-LLM-Authorization` is a distinct header from `X-MCP-Authorization`
+  (used separately to forward a caller's JWT to MCP servers configured with
+  `auth: forward_jwt`; see the MCP config reference). The two are configured
+  independently — enabling one has no effect on the other — and a caller
+  that wants the same token forwarded to both destinations sends both
+  headers.
+- The gateway's own API-key authentication (`API_SERVER_KEY`) is unchanged:
+  every request still authenticates the ordinary way regardless of whether
+  `X-LLM-Authorization` is present.
+
 ### GET /health
 
 Health check. Returns `{"status": "ok"}`. Also available at **GET /v1/health** for OpenAI-compatible clients that expect the `/v1/` prefix.
@@ -729,6 +782,26 @@ External UIs can manage Hermes sessions over REST without standing up the dashbo
 | `POST` | `/api/sessions/{id}/chat/stream` | SSE wrapper over a single turn — emits `assistant.delta`, `assistant.commentary` (mid-turn commentary: `message_id`, `text`, `already_streamed`; never folded into `assistant.completed`), `tool.started`, `tool.completed`, `tool.failed` (a tool that finished with an error), then a terminal `run.completed` / `run.failed` / `run.cancelled` event that matches how the turn ended (see [Terminal run status](../../developer-guide/programmatic-integration.md#terminal-run-status)) |
 
 `/v1/capabilities` advertises the full surface via `session_*` feature flags and `endpoints.session_*` entries so external UIs can detect support and fall back safely. Inline images are supported in `chat` and `chat/stream` payloads (multimodal-aware path).
+
+### End-user attribution (`X-Hermes-User-Id`)
+
+A frontend proxying many human users through one Hermes deployment (e.g. a shared internal
+dashboard) can declare which end user is actually chatting via `X-Hermes-User-Id` — any
+string identifier (email, username, etc.) is accepted, unvalidated. It threads through to
+`AIAgent(user_id=...)` — the same gateway-identity field every other platform (Telegram,
+Discord, ...) already populates from its own session source — and is passed as `user_id` on
+the `pre_api_request` plugin hook, so observability plugins (e.g. a Langfuse plugin that sets
+it on the trace) can attribute a turn to the real end user instead of only the shared caller,
+enabling Langfuse's per-user usage/cost/feedback views. Purely
+observability-facing: it grants nothing and is never used for authorization.
+
+```bash
+# attribute this turn's trace to a specific end user
+curl -X POST http://localhost:8642/api/sessions/$ID/chat/stream \
+  -H "Authorization: Bearer $API_SERVER_KEY" \
+  -H "X-Hermes-User-Id: alice@example.com" \
+  -d '{"input": "what files changed in the last hour?"}'
+```
 
 ```bash
 # fork a session and run one turn
