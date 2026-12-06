@@ -13,6 +13,7 @@ import uuid
 
 from gateway.config import Platform
 from gateway.session_api import bind_api_steps, restore_api_session, run_steps, run_steps_off_loop
+from gateway.session_api_forwarding import executing_forwarded, hold_forwarded
 from gateway.session_authority import admission_row
 from gateway.session_persistence import authority_persistence
 from gateway.session_results import admission_result
@@ -85,7 +86,8 @@ def api_session_vars():
     current = api_execution.get()
     if current is None:
         return {}
-    return {'session_history_delivery': current['settings'].get('session_history_delivery') or ''}
+    return {'session_history_delivery': current['settings'].get('session_history_delivery') or '',
+            'mcp_jwt': current.get('forwarded', {}).get('forwarded_mcp_jwt') or ''}
 
 
 def check_api_settings(adapter, settings):
@@ -388,9 +390,10 @@ async def observe_api_turn(admitted, **kwargs):
     registered = observers.setdefault(row['admission_id'], [])
     registered.append(observer)
     try:
-        authority._publish_pending(ref)
-        authority._schedule(ref)
-        await asyncio.shield(waiter)
+        with hold_forwarded(authority, row['admission_id'], kwargs):
+            authority._publish_pending(ref)
+            authority._schedule(ref)
+            await asyncio.shield(waiter)
     except AuthorityRefusal as exc:
         # Retirement releases every observer with runtime_draining, the same reason a refused
         # request gets. This one's input is admitted: say so while the row is still queued.
@@ -470,7 +473,8 @@ def prepare_api_execution(authority, ref, payload):
     return {'adapter': adapter, 'settings': settings, 'history': data['history'] if data else None,
             'content': content, 'turn_author': data.get('turn_author') if data else None,
             'relay_metadata': data.get('relay_metadata') if data else None,
-            'resume_unanswered': bool(data and data.get('resume_unanswered'))}
+            'resume_unanswered': bool(data and data.get('resume_unanswered')),
+            'forwarded': executing_forwarded(authority, ref.session_id)}
 
 
 def _api_observers(authority, session_id):
@@ -589,7 +593,8 @@ def prepare_api_runtime(model, runtime_kwargs):
         requested_model=options.get('requested_model'), requested_provider=options.get('requested_provider'),
         route=route, session_model=options.get('session_model'),
         confirmed_runtime_lock=bool(options.get('confirmed_runtime_lock')),
-        gateway_session_key=None, session_id=None)
+        gateway_session_key=None, session_id=None,
+        forwarded_llm_jwt=current.get('forwarded', {}).get('forwarded_llm_jwt'))
     if options.get('confirmed_runtime_lock'):
         # The lock's provider as the catalog resolved it (a named ``providers:`` entry -> ``custom``):
         # the settled turn is checked against this, not the request's alias (#148601).

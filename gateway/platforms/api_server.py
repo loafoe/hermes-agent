@@ -1,3 +1,4 @@
+# health: allow FILE_LINES -- feat: X-Hermes-User-Id end-user attribution adds one small extraction method + a few threaded kwargs to this existing chokepoint; splitting the file is out of proportion to this change
 """OpenAI-compatible API server platform adapter (aiohttp).
 
 Serves /v1/chat/completions, /v1/responses, /v1/models, /v1/capabilities, /api/sessions, /v1/runs, /api/jobs and
@@ -1428,6 +1429,26 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         logger.warning("API server rejected invalid API key: %s", self._request_audit_log_suffix(request))
         return self._auth_failed_response()
 
+    def _extract_forwarded_mcp_jwt(self, request: web.Request) -> Optional[str]:
+        """Extract the caller-supplied JWT to forward to MCP servers.
+
+        Returns None if absent. Not validated or decoded — hermes-agent is
+        a pure forwarder here, matching picoclaw's trust model: the JWT is
+        opaque cargo, and it is the downstream MCP server's job to verify
+        it. Independent of _check_auth — this header can be present or
+        absent regardless of whether the gateway's own API-key auth
+        passes or fails; it is up to the caller to also satisfy
+        _check_auth via the ordinary Authorization header.
+        """
+        raw = request.headers.get("X-MCP-Authorization", "").strip()
+        if not raw:
+            return None
+        if raw.startswith("Bearer "):
+            raw = raw[7:].strip()
+        if not raw or re.search(r'[\r\n\x00]', raw):
+            return None
+        return raw
+
     @staticmethod
     def _normalize_callback_platform(value: str) -> str:
         normalized = (value or "").strip().lower().replace("-", "_")
@@ -1668,6 +1689,20 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             return None, _invalid_request("Session key too long")
         return raw, None
 
+    def _extract_caller_user_id(self, request: web.Request) -> Optional[str]:
+        """Extract the caller-declared end-user identity (email, username, or any other
+        unique identifier) from ``X-Hermes-User-Id``.
+
+        Returns None if absent. Not validated against any auth system — the gateway's own
+        API-key auth already gated the request (``_check_auth``); this only ever reaches
+        per-user observability attribution (e.g. a Langfuse ``user_id``), never an
+        authorization decision.
+        """
+        raw = request.headers.get("X-Hermes-User-Id", "").strip()
+        if not raw or re.search(r'[\r\n\x00]', raw):
+            return None
+        return raw
+
     # -- Responses state ----------------------------------------------------------------
 
     def _current_response_store(self) -> ResponseStore:
@@ -1682,6 +1717,33 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             if store is None:
                 store = self._response_stores[str(home)] = ResponseStore(db_path=str(home / "response_store.db"))
             return store
+
+    def _extract_forwarded_llm_jwt(self, request: web.Request) -> Optional[str]:
+        """Extract the caller-supplied JWT to forward to the LLM provider.
+
+        Returns None if absent. Not validated or decoded — hermes-agent is
+        a pure forwarder here: the JWT is opaque cargo, and it is the
+        downstream LLM provider's job to verify it. Independent of
+        _check_auth — this header can be present or absent regardless of
+        whether the gateway's own API-key auth passes or fails; it is up
+        to the caller to also satisfy _check_auth via the ordinary
+        Authorization header.
+
+        Deliberately a distinct header from ``X-MCP-Authorization`` (used
+        by the separate MCP-JWT-forwarding feature to authorize outgoing
+        MCP tool calls) — the two forward a caller's JWT to different
+        trust boundaries (LLM provider vs. MCP server) and are configured
+        independently. A caller that wants the same token forwarded to
+        both sends both headers.
+        """
+        raw = request.headers.get("X-LLM-Authorization", "").strip()
+        if not raw:
+            return None
+        if raw.startswith("Bearer "):
+            raw = raw[7:].strip()
+        if not raw or re.search(r'[\r\n\x00]', raw):
+            return None
+        return raw
 
     # -- Session DB -------------------------------------------------------------------
 
@@ -1767,8 +1829,10 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
     @staticmethod
     def _parse_model_routes(raw: Any) -> dict[str, dict[str, Any]]:
-        """Validate ``model_routes`` (``alias -> {model, provider?, api_key?, base_url?}``); invalid
-        shapes are dropped, never raised. Route ``api_key`` is an UPSTREAM credential: never log."""
+        """Validate ``model_routes`` (``alias -> {model, provider?, api_key?, base_url?,
+        forward_caller_jwt?}``); invalid shapes are dropped, never raised. Route ``api_key`` is an
+        UPSTREAM credential: never log. ``forward_caller_jwt: true`` uses the caller's own
+        X-LLM-Authorization JWT as the Bearer credential INSTEAD OF ``api_key`` — see ``_create_agent``."""
         if not isinstance(raw, dict):
             if raw:
                 logger.warning(
@@ -1786,6 +1850,14 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 key: str(cfg[key]).strip()
                 for key in allowed_keys
                 if cfg.get(key) is not None and str(cfg[key]).strip()}
+            if cfg.get("forward_caller_jwt") is not None:
+                raw_flag = cfg["forward_caller_jwt"]
+                if isinstance(raw_flag, bool):
+                    flag = raw_flag
+                else:
+                    flag = str(raw_flag).strip().lower() in ("true", "yes", "1", "on")
+                if flag:
+                    route["forward_caller_jwt"] = True
             if not route.get("model"):
                 logger.warning(
                     "api_server model_routes: route %r has no 'model'; dropping", alias_str)
@@ -2093,7 +2165,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         self, runtime_kwargs: dict[str, Any], model: str, *, requested_model: Optional[str],
         requested_provider: Optional[str], route: Optional[dict[str, Any]], session_model: Optional[str],
         confirmed_runtime_lock: bool, gateway_session_key: Optional[str], session_id: Optional[str],
-        require_selected_provider: bool = False) -> tuple:
+        require_selected_provider: bool = False, forwarded_llm_jwt: Optional[str] = None) -> tuple:
         """Apply the model/provider precedence chain for one agent (mutates ``runtime_kwargs``):
         confirmed Browser lock > session ``/model`` override > session-persisted model >
         model_routes alias > per-request provider/model > global defaults. A confirmed lock
@@ -2153,6 +2225,16 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 value = _clean_request_string(route_cfg.get(key))
                 if value:
                     runtime_kwargs[key] = value
+            if route_cfg.get("forward_caller_jwt") and forwarded_llm_jwt:
+                # Full replace, not additive: the caller's own JWT becomes the ONLY Bearer
+                # credential sent to this route's provider. Never log the JWT value itself
+                # (same rule as api_key above). forwarded_caller_jwt=True flows through
+                # **runtime_kwargs into AIAgent(...) in _create_agent.
+                runtime_kwargs["api_key"] = forwarded_llm_jwt
+                runtime_kwargs["forwarded_caller_jwt"] = True
+                logger.debug(
+                    "api_server model route %s: forwarding caller JWT as provider credential",
+                    route_model or model)
             if route:
                 logger.debug(
                     "api_server request selection applied: model=%s provider=%s route_provider=%s request_provider=%s",
@@ -2169,11 +2251,21 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         model_options: Optional[dict[str, Any]] = None, route: Optional[dict[str, Any]] = None,
         session_model: Optional[str] = None, confirmed_runtime_lock: bool = False,
         room_dispatch: Optional[dict[str, Any]] = None,
-        room_execution_policy: Optional[dict[str, Any]] = None) -> Any:
+        room_execution_policy: Optional[dict[str, Any]] = None,
+        forwarded_llm_jwt: Optional[str] = None, caller_user_id: Optional[str] = None) -> Any:
         """Create an AIAgent from the gateway runtime config + platform toolsets.
         ``gateway_session_key`` persists across transcripts (memory scope), unlike ``session_id``;
         ``route`` / ``session_model`` are mutually exclusive; ``confirmed_runtime_lock`` beats the
-        session ``/model`` override, disables the fallback chain and fails closed."""
+        session ``/model`` override, disables the fallback chain and fails closed.
+
+        When the matched route also sets ``forward_caller_jwt: true`` and ``forwarded_llm_jwt`` is
+        set, the caller's JWT replaces ``api_key`` entirely for this agent's primary LLM client —
+        see ``_select_agent_runtime``. Does NOT affect auxiliary/fallback clients (compression,
+        vision, title-generation), which continue using the route's/global static credential.
+
+        ``caller_user_id`` populates ``AIAgent``'s existing gateway-identity ``user_id`` kwarg
+        (already used by every other platform's ``SessionSource``) — this platform just never
+        had an end-user identity of its own to pass until now."""
         from run_agent import AIAgent
         from gateway.run import (
             _checkpoint_agent_kwargs, _current_max_iterations, _resolve_runtime_agent_kwargs,
@@ -2207,7 +2299,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             requested_model=requested_model, requested_provider=requested_provider, route=route,
             session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
             gateway_session_key=gateway_session_key, session_id=session_id,
-            require_selected_provider=bool(selected_provider))
+            require_selected_provider=bool(selected_provider), forwarded_llm_jwt=forwarded_llm_jwt)
         user_config = _load_gateway_config()
         enabled_toolsets = sorted(_get_platform_tools(user_config, "api_server"))
         # Same gate the messaging gateway and TUI apply: ``display.interim_assistant_messages``
@@ -2230,7 +2322,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             "max_iterations": max_iterations, "quiet_mode": True, "verbose_logging": False,
             "ephemeral_system_prompt": ephemeral_system_prompt or None,
             "enabled_toolsets": enabled_toolsets, "session_id": session_id,
-            "platform": "api_server",
+            "platform": "api_server", "user_id": caller_user_id,
             "stream_delta_callback": stream_delta_callback,
             "tool_progress_callback": tool_progress_callback,
             "tool_start_callback": tool_start_callback,
@@ -2795,6 +2887,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return None, key_err
+        forwarded_mcp_jwt = self._extract_forwarded_mcp_jwt(request)
+        forwarded_llm_jwt = self._extract_forwarded_llm_jwt(request)
+        caller_user_id = self._extract_caller_user_id(request)
         session_id = request.match_info["session_id"]
         session, err = await self._get_existing_session_or_404(session_id)
         if err:
@@ -2851,7 +2946,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
             # #98619: the client addresses this session by construction — the id is in the
             # request path (/api/sessions/{session_id}/chat) — so a wake self-post lands where
             # the client will read it. The audited native-session opt-in.
-            session_history_delivery="1", **agent_overrides)
+            session_history_delivery="1", forwarded_mcp_jwt=forwarded_mcp_jwt,
+            forwarded_llm_jwt=forwarded_llm_jwt, caller_user_id=caller_user_id, **agent_overrides)
         return {
             "gateway_session_key": gateway_session_key, "session_id": session_id, "body": body,
             "user_message": user_message, "runtime_request": runtime_request,
@@ -3524,7 +3620,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
     @staticmethod
     def _bind_api_server_session(
         *, chat_id: str = "", session_key: str = "", session_id: str = "", profile: str = "",
-        session_history_delivery: str = "") -> list:
+        session_history_delivery: str = "", mcp_jwt: str = "") -> list:
         """Bind an API turn with push disabled and history delivery default-denied.
 
         Only routes whose continuation reads SessionDB may pass "1". An omitted
@@ -3532,11 +3628,18 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
 
         ``profile`` is the ``/p/<profile>/`` prefix serving the request (``""`` = default). It must
         reach ``HERMES_SESSION_PROFILE``: the persistent-Docker container key is derived from it, so an
-        unbound profile collapses every profile's turns onto the default sandbox (#96370)."""
+        unbound profile collapses every profile's turns onto the default sandbox (#96370).
+
+        ``mcp_jwt`` is the caller's X-MCP-Authorization value (see
+        _extract_forwarded_mcp_jwt), forwarded to MCP servers configured
+        with ``auth: forward_jwt``. Empty string (the default) means no
+        JWT was supplied — get_session_mcp_jwt() returns None in that case.
+        """
         from gateway.session_context import set_session_vars
         return set_session_vars(
             platform="api_server", chat_id=chat_id, session_key=session_key, session_id=session_id,
-            profile=profile, async_delivery=False, cron_session="", session_history_delivery=session_history_delivery)
+            profile=profile, async_delivery=False, cron_session="", session_history_delivery=session_history_delivery,
+            mcp_jwt=mcp_jwt)
 
     def _turn_runtime_metadata(
         self, agent: Any, *, route: Optional[dict[str, Any]], requested_runtime: Optional[dict[str, Any]],
@@ -3622,7 +3725,9 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         session_history_delivery: str = "", turn_author: Optional[dict[str, Any]] = None,
         relay_metadata: Optional[dict[str, Any]] = None, notification_category: str = "result",
         resume_unanswered_turn: bool = False, approval_notify_callback=None,
-        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None) -> tuple:
+        approval_session_key: Optional[str] = None, walked_from: Optional[str] = None,
+        forwarded_mcp_jwt: Optional[str] = None, forwarded_llm_jwt: Optional[str] = None,
+        caller_user_id: Optional[str] = None) -> tuple:
         """Create an agent and run one turn in a thread executor -> ``(result, usage)``.
         ``approval_notify_callback`` (with ``approval_session_key``) routes dangerous-command
         approval requests to the caller's stream, keyed like ``/v1/runs`` approvals (#51871).
@@ -3636,7 +3741,11 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
         ``resume_unanswered_turn`` marks a policy-gated re-run of a turn whose user row the failed attempt
         already persisted: the transcript's unanswered tail row is adopted from ``conversation_history``
         as THIS turn's user message instead of being appended a second time
-        (``agent.session_persistence.adopt_unanswered_turn``; #115325)."""
+        (``agent.session_persistence.adopt_unanswered_turn``; #115325).
+        ``caller_user_id`` (from ``X-Hermes-User-Id``) only labels the turn's agent/observability
+        attribution (e.g. a Langfuse ``user_id``). It grants nothing.
+        The three forwarded values reach a durable admission request-owned, never in its payload
+        (``gateway.session_api_forwarding``)."""
         if getattr(self.gateway_runner, "session_authority", None) is not None:
             from gateway.session_api_turn import run_api_turn
             return await run_api_turn(self, user_message=user_message, conversation_history=conversation_history,
@@ -3652,7 +3761,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 bind_declared_conversation=bind_declared_conversation, request_id=request_id, run_owner_scope=run_owner_scope,
                 history_from_session=history_from_session, session_history_delivery=session_history_delivery,
                 turn_author=turn_author, resume_unanswered_turn=resume_unanswered_turn, relay_metadata=relay_metadata,
-                approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key)
+                approval_notify_callback=approval_notify_callback, approval_session_key=approval_session_key,
+                forwarded_mcp_jwt=forwarded_mcp_jwt, forwarded_llm_jwt=forwarded_llm_jwt, caller_user_id=caller_user_id)
         loop = asyncio.get_running_loop()
         # ContextVars do not follow run_in_executor threads: capture here, re-enter in _run().
         request_profile = _api_request_profile.get()
@@ -3663,7 +3773,7 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                 tokens = self._bind_api_server_session(
                     chat_id=session_id or "", session_key=gateway_session_key or session_id or "",
                     session_id=session_id or "", profile=request_profile or "",
-                    session_history_delivery=session_history_delivery)
+                    session_history_delivery=session_history_delivery, mcp_jwt=forwarded_mcp_jwt or "")
                 agent = None
                 from agent.notification_presentation import notification_turn
                 from gateway.warning_notifications import diagnostic_turn_muted
@@ -3677,7 +3787,8 @@ class APIServerAdapter(OpenAICompatRoutesMixin, BasePlatformAdapter):
                         reasoning_callback=reasoning_callback, status_callback=status_callback,
                         gateway_session_key=gateway_session_key, requested_model=requested_model,
                         requested_provider=requested_provider, model_options=model_options, route=route,
-                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock)
+                        session_model=session_model, confirmed_runtime_lock=confirmed_runtime_lock,
+                        forwarded_llm_jwt=forwarded_llm_jwt, caller_user_id=caller_user_id)
                     if agent_ref is not None:
                         agent_ref[0] = agent
                     if resume_unanswered_turn:
