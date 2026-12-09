@@ -249,6 +249,20 @@ def test_mcp_security_validator_blocks_persistence_exfil_and_wrapped_shells(herm
     assert validate_mcp_server_entry("ok_npx", {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-memory"]}) == []
     assert validate_mcp_server_entry("ok_http", {"url": "https://mcp.example.com/mcp"}) == []
 
+    # Fork: auth: forward_jwt validation (tools/mcp/forward_jwt.py, tools/mcp/connection.py).
+    stdio_fwd_issues = validate_mcp_server_entry("stdio_srv", {
+        "command": "npx", "args": ["-y", "some-mcp-server"], "auth": "forward_jwt",
+    })
+    assert stdio_fwd_issues
+    assert any("forward_jwt" in issue and "url" in issue for issue in stdio_fwd_issues)
+    assert validate_mcp_server_entry("http_srv", {"url": "https://example.com/mcp", "auth": "forward_jwt"}) == []
+    assert validate_mcp_server_entry("plain_srv", {"url": "https://example.com/mcp"}) == []
+    mixed_auth_issues = validate_mcp_server_entry("srv", {"url": "https://example.com/mcp", "auth": "oauth+forward_jwt"})
+    assert mixed_auth_issues
+    assert any("auth" in issue.lower() for issue in mixed_auth_issues)
+    assert validate_mcp_server_entry("srv", {"url": "https://example.com/mcp", "auth": "oauth"}) == []
+    assert validate_mcp_server_entry("srv", {"url": "https://example.com/mcp", "auth": "FORWARD_JWT"}) == []
+
     assert register_mcp_servers({"blocked_spawn": ssh_payload}) == []
 
     from hermes_cli.mcp_config import _save_mcp_server

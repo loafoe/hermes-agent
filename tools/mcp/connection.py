@@ -1118,6 +1118,15 @@ class MCPServerTask:
             logger.warning("MCP OAuth setup failed for '%s': %s", self.name, exc)
             raise
 
+    def _build_forward_jwt_auth(self):
+        """``auth: forward_jwt`` (fork): an httpx Auth that sends the calling turn's JWT on that call's own
+        requests only (``tools.mcp.forward_jwt``). Mutually exclusive with OAuth: the config validator
+        (``hermes_cli/mcp_security.py``) refuses any other ``auth`` value."""
+        if self._auth_type != "forward_jwt":
+            return None
+        from tools.mcp.forward_jwt import build_forward_jwt_auth  # health: allow PLC0415 -- mirrors _build_oauth_auth's lazy import
+        return build_forward_jwt_auth()
+
     def _sse_transport(self, url: str, headers: dict, connect_timeout: float,
                        ssl_verify, client_cert, oauth_auth, strict_cfg_headers: bool,
                        *, read_timeout: Optional[float] = None):
@@ -1276,7 +1285,8 @@ class MCPServerTask:
         read_timeout = _resolve_http_read_timeout(config)
         common = (
             url, headers, connect_timeout, config.get("ssl_verify", True),
-            _resolve_client_cert(self.name, config), self._build_oauth_auth(url, config),
+            _resolve_client_cert(self.name, config),
+            self._build_oauth_auth(url, config) or self._build_forward_jwt_auth(),
             bool(config.get("strict_redirect_headers")),
         )
         handshake_before = self.initialize_result

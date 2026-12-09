@@ -39,6 +39,7 @@ from tools.mcp.errors import (
     _TOOL_CALL_STATUSES, _auth_error_detail, _is_auth_error, _is_session_expired_error, _is_ts_session_gate_error,
     _mcp_call_failed_message)
 from tools.mcp.errors import liveness_for
+from tools.mcp.forward_jwt import _FORWARDED_MCP_JWT, caller_jwt
 from tools.mcp.policy import (
     RetrySafety,
     _RefusedRetry,
@@ -74,6 +75,11 @@ _BAD_TOKEN_MSG = (
 _APP_TOKEN_MSG = (
     "MCP server '{s}' rejected this call with 401: the access token its app published was refused. Do NOT retry "
     "this tool — ask the user to restart the app (or reconnect it in Hermes), then try again.")
+# auth: forward_jwt (fork): the refused token is the API caller's own, never one Hermes holds or can renew.
+_FORWARDED_JWT_REFUSED_MSG = (
+    "MCP server '{s}' rejected this call with 401: the caller's forwarded JWT (X-MCP-Authorization on the API "
+    "request) is missing, expired or not accepted by this server. Do NOT retry this tool — ask the user to sign in "
+    "again.")
 _AUTH_FAILURE_MSG_BY_SHAPE = {"anonymous": _NEEDS_SIGNIN_MSG, "headers": _BAD_TOKEN_MSG, "app": _APP_TOKEN_MSG}
 _STDIO_NO_RESPAWN_MSG = (
     "MCP server '{s}' stdio subprocess had exited (this is not a timeout — the call never reached the server). A "
@@ -164,6 +170,10 @@ def _handle_auth_error_and_retry(server_name: str, exc: BaseException, retry_cal
     *swallowed_401* answers whether the wire saw a 401 for this call that the SDK folded into *exc*."""
     if not _is_auth_error(exc) and not swallowed_401():
         return None
+    if _http_auth_shape(server_name) == "forward_jwt":
+        # Fork: no OAuth recovery and no retry (only the caller can supply another JWT), and no breaker strike:
+        # one caller's expired JWT must not open the breaker on a server every other caller shares.
+        return tool_error(_FORWARDED_JWT_REFUSED_MSG.format(s=server_name), needs_reauth=True, server=server_name)
     from tools.mcp.auth.coordinator import get_manager
     try:
         recovered = _loop._run_on_mcp_loop(lambda: get_manager().handle_401(server_name, None), timeout=10)
@@ -204,16 +214,18 @@ def _claim_tool_call_404(statuses: dict) -> bool:
 
 
 def _http_auth_shape(server_name: str) -> Optional[str]:
-    """How a registered HTTP server authenticates: ``"oauth"``, ``"app"`` (bearer read from its app's runtime
-    file at connect), ``"headers"`` (static bearer/API key) or ``"anonymous"`` (url only — a 401 is a first
-    sign-in request, not an expired credential); None when the server is unknown or not HTTP."""
+    """How a registered HTTP server authenticates: ``"oauth"``, ``"forward_jwt"`` (the API caller's own JWT, fork),
+    ``"app"`` (bearer read from its app's runtime file at connect), ``"headers"`` (static bearer/API key) or
+    ``"anonymous"`` (url only — a 401 is a first sign-in request, not an expired credential); None when the
+    server is unknown or not HTTP."""
     with _store.lock:
         srv = _store.servers.get(_resolve_server_key(server_name))
     config = getattr(srv, "_config", None)
     if not isinstance(config, dict) or not config.get("url"):
         return None
-    if getattr(srv, "_auth_type", "") == "oauth":
-        return "oauth"
+    auth_type = getattr(srv, "_auth_type", "")
+    if auth_type in ("oauth", "forward_jwt"):
+        return auth_type
     if liveness_for(server_name).kind == "server_json":
         return "app"
     return "headers" if config.get("headers") else "anonymous"
@@ -699,6 +711,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             parallel = _server_key(server_name) in _store.parallel_safe
         image_paths: list[str] = []
         report = current_tool_progress()
+        forwarded_jwt = caller_jwt(server)  # auth: forward_jwt (fork); None for every other server
 
         async def _on_progress(progress, total, message):
             if report is not None:
@@ -713,6 +726,7 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float, *,
             nonlocal reached_server
             statuses.clear()
             _TOOL_CALL_STATUSES.set(statuses)
+            _FORWARDED_MCP_JWT.set(forwarded_jwt)  # same channel: only this call's own requests send it
             async with _tool_call_scope(server, parallel, turn_callbacks), _track_inflight_rpc(
                     server, server_name, op, retry_safe=read_only):
                 _check_call_admission(server)
@@ -766,12 +780,14 @@ def _make_utility_handler(op: str, log_label: str, rpc, render, required: Option
                 return tool_error(f"MCP server '{server_name}' is not connected")
             if required and not args.get(required):
                 return tool_error(f"Missing required parameter '{required}'")
+            forwarded_jwt = caller_jwt(server)  # auth: forward_jwt (fork), read on the agent's thread
 
             statuses: dict = {}
 
             async def _call():
                 statuses.clear()
                 _TOOL_CALL_STATUSES.set(statuses)
+                _FORWARDED_MCP_JWT.set(forwarded_jwt)  # this task's requests only (tools.mcp.forward_jwt)
                 async with server._rpc_lock:
                     _check_call_admission(server)
                     result = await rpc(server.session, args, server_name)
