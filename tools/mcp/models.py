@@ -85,7 +85,9 @@ _MCP_LOOP_DRAIN_TIMEOUT = 3.0
 _JSONRPC_METHOD_NOT_FOUND = -32601
 _MCP_LIST_MAX_PAGES = 50
 _CONNECT_RETRY_BASE_BACKOFF_SEC, _CONNECT_RETRY_MAX_BACKOFF_SEC = 30.0, 600.0
-_CIRCUIT_BREAKER_THRESHOLD, _CIRCUIT_BREAKER_COOLDOWN_SEC = 3, 60.0
+# fork: raised from upstream's 3 -- a legitimately noisy-but-reachable MCP server (e.g. Jira) tripped
+# the breaker on real, non-transport errors well before 3 consecutive failures meant "unreachable".
+_CIRCUIT_BREAKER_THRESHOLD, _CIRCUIT_BREAKER_COOLDOWN_SEC = 30, 60.0
 _TRUST_FULL, _TRUST_UNTRUSTED = "full", "untrusted"
 _LOCK_UNAVAILABLE: Any = object()
 _MCP_DISCOVERY_PASS_MAX_SEC = 300
